@@ -100,8 +100,8 @@ class CMDApi:
         elapsed = 0
         while self.thread_manager._running:
 
-            if elapsed >= 5:
-                elapsed -= 5
+            if elapsed >= 0.5:
+                elapsed -= 0.5
                 self.old_terminal_size = self.current_terminal_size
                 self.current_terminal_size = shutil.get_terminal_size()
 
@@ -239,31 +239,84 @@ class Waiter:
             'timer' : {
                 'overwrite_fast_executions' : False,
                 'fast_execution_time_threshold' : 1.0,
+            },
+            'iterate' : {
+                'length_progress_bar' : 40
             }
         }
 
 
+    def iterate(self, iterable):
+        
+        if type(iterable) == int:
+            iterable = range(iterable)
+
+        if type(iterable) == float:
+            iterable = range(int(iterable))
+
+        char_map = {
+            0: "▏",
+            1: "▎",
+            2: "▍",
+            3: "▌",
+            4: "▋",
+            5: "▊",
+            6: "▉",
+            7: "█"
+        }
+
+        for index, item in enumerate(iterable):
+        
+            if self.cmd.FLAG_terminal_size_changed or index == 0:
+                self.cmd.FLAG_terminal_size_changed = False
+                self.settings['iterate']['length_progress_bar'] = max(4, self.cmd.current_terminal_size.columns - 26 - 2 * len(str(len(iterable))))
+                buffer = ""
+
+            progress_bar_length = self.settings['iterate']['length_progress_bar']
+
+            update_frequency = len(iterable) // (progress_bar_length * 8) if len(iterable) >= progress_bar_length * 8 else 1
+            
+            if (index % update_frequency == 0 and index != len(iterable) - 1) or index == len(iterable) - 1:
+                index += 1
+                progress = index / len(iterable)
+                filled_length = int(progress_bar_length * progress)
+                remainder = int((progress_bar_length * progress - filled_length) * 8)
+                unfilled_length = progress_bar_length - filled_length - 1
+
+                interp_color = MathUtils.interp_oklch([int("0xdc", 16), int("0x14", 16), int("0x3c", 16)], [int("0x4f", 16), int("0xff", 16), int("0x8f", 16)], progress)
+                start_iterate_code = self.cmd.get_foreground_color_code(*interp_color)
+
+                precision = 5 - len(str(int(progress * 100))) - 1
+                if index != len(iterable):
+                    buffer = f"\r{start_iterate_code}Progress:  ┤{char_map[7] * filled_length}{char_map.get(remainder, '')}{' ' * unfilled_length}├ {progress * 100:.{precision}f}% | {index:0>{len(str(len(iterable)))}} / {len(iterable)}{self.cmd.get_reset_code()}"
+                    print(buffer, end="", flush=True)
+                else:
+                    print(f"\r{start_iterate_code}Completed! ┤{char_map[7] * progress_bar_length}├ {progress * 100:.{precision}f}% | {index:0^{len(str(len(iterable)))}} / {len(iterable)}{self.cmd.get_reset_code()}", end="\n", flush=True)
+
+            yield item
+
+
     def log(self, *args):
-        self.write(*args, settings=self.settings['log'])
+        self.__write(*args, settings=self.settings['log'])
 
 
     def successfull(self, *args):
-        self.write(*args, settings=self.settings['successfull'])
+        self.__write(*args, settings=self.settings['successfull'])
         
 
     def warning(self, *args):
-        self.write(*args, settings=self.settings['warning'])
+        self.__write(*args, settings=self.settings['warning'])
         
 
     def error(self, *args):
-        self.write(*args, settings=self.settings['error'])
+        self.__write(*args, settings=self.settings['error'])
 
 
     def custom_log(self, *args):
-        self.write(*args, settings=self.settings['custom'])
+        self.__write(*args, settings=self.settings['custom'])
         
 
-    def write(self, *args, settings=None):
+    def __write(self, *args, settings=None):
 
         if settings is None:
             settings = self.settings['log']
@@ -343,6 +396,10 @@ if __name__ == "__main__":
     w.error("File not found!")
     w.custom_log("This is a custom message.")
 
+    print("\n------\n")
+
+    for i in w.iterate(5000):
+        sleep(0.001)
 
     print("\n------\n")
 
