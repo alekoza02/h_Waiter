@@ -5,7 +5,8 @@ from pathlib import Path
 from time import perf_counter, sleep
 from datetime import datetime
 import math
-
+import re; ansi_escape = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+from queue import Queue
 import sys
 
 def cache_ANSI_codes(func, *args, **kwargs):
@@ -15,6 +16,15 @@ def cache_ANSI_codes(func, *args, **kwargs):
         if key not in cache:
             cache[key] = func(*args, **kwargs)
         return cache[key]
+    return wrapper
+
+
+def time_function(func, *args, **kwargs):
+    def wrapper(*args, **kwargs):
+        start_timer = perf_counter()
+        func(*args, **kwargs)
+        stop_timer = perf_counter()
+        args[0].tot_compute_time += stop_timer - start_timer
     return wrapper
 
 
@@ -45,7 +55,7 @@ class ThreadManager:
     _instance = None
     _lock = threading.Lock()
     _running = True
-    RESPONSIVNESS_UPDATE_INTERVAL = 0.1
+    RESPONSIVNESS_UPDATE_INTERVAL = 0.0001
 
     def __new__(cls):
         if cls._instance is None:
@@ -95,6 +105,30 @@ class CMDApi:
         self.thread_manager = ThreadManager()
         self.thread_manager.create_thread("terminal_size_watcher", self.__check_terminal_size)
 
+    @staticmethod
+    def truncate_fast(s, max_width):
+        visible = 0
+        last_end = 0
+
+        for m in ansi_escape.finditer(s):
+            start, end = m.span()
+
+            # visible chars before this ANSI block
+            chunk_len = start - last_end
+
+            if visible + chunk_len >= max_width:
+                return s[:last_end + (max_width - visible)]
+
+            visible += chunk_len
+            last_end = end  # skip ANSI completely
+
+        # tail after last ANSI
+        tail_len = len(s) - last_end
+
+        if visible + tail_len >= max_width:
+            return s[:last_end + (max_width - visible)]
+
+        return s
 
     def __check_terminal_size(self):
         elapsed = 0
@@ -192,9 +226,14 @@ class Waiter:
     def __init__(self):
 
         self.start_time = perf_counter()
+        self.tot_compute_time = 0
 
         self.cmd = CMDApi()
         self.thread_manager = ThreadManager()
+
+        self.history = []
+        self.buffer = Queue()
+
         self.settings = {
             'log' : {
                 'fg_color': (-1, -1, -1),
@@ -238,16 +277,60 @@ class Waiter:
             },
             'timer' : {
                 'overwrite_fast_executions' : False,
-                'fast_execution_time_threshold' : 1.0,
+                'fast_execution_time_threshold' : 1,
+                'name_len' : 60
             },
             'iterate' : {
                 'length_progress_bar' : 40
+            },
+            'general' : {
+                'flush_whole_history_on_size_change' : True
             }
         }
+
+        self.thread_manager.create_thread('prompt_flush', self.__prompt_flush)
+
+
+    def __prompt_flush(self):
+
+        cached_reset_code = self.cmd.get_reset_code()
+
+        while self.thread_manager._running:
+
+            ending = ""
+            terminal_width = self.cmd.current_terminal_size.columns
+            terminal_height = self.cmd.current_terminal_size.lines
+
+            history_slice = slice(None, None) if self.settings['general']['flush_whole_history_on_size_change'] else slice(-terminal_height, None)
+
+            if self.cmd.FLAG_terminal_size_changed:
+                self.cmd.FLAG_terminal_size_changed = False
+                print("\033c", end="")
+                for output in self.history[history_slice]:
+                    if output.endswith(("\n", "\r")):
+                        ending = output[-1]
+                        ending_slice = slice(None, -1)
+                    output_truncated = self.cmd.truncate_fast(output, terminal_width)
+                    print(f"{output_truncated[ending_slice]}{cached_reset_code}", end=ending, flush=True)
+
+            ending = ""
+            while not self.buffer.empty():
+                save, output = self.buffer.get()
+                if output.endswith(("\n", "\r")):
+                    ending = output[-1]
+                    ending_slice = slice(None, -1)
+                output_truncated = self.cmd.truncate_fast(output, terminal_width)
+                print(f"{output_truncated[ending_slice]}{cached_reset_code}", end=ending, flush=True)
+            
+                if save:
+                    self.history.append(output)
+            sleep(self.thread_manager.RESPONSIVNESS_UPDATE_INTERVAL)
 
 
     def iterate(self, iterable):
         
+        start_compute_timer = perf_counter()
+
         if type(iterable) == int:
             iterable = range(iterable)
 
@@ -265,16 +348,14 @@ class Waiter:
             7: "█"
         }
 
+        self.tot_compute_time += perf_counter() - start_compute_timer
+
+        progress_bar_length = self.settings['iterate']['length_progress_bar']
+        update_frequency = len(iterable) // (progress_bar_length * 8) if len(iterable) >= progress_bar_length * 8 else 1
+        
         for index, item in enumerate(iterable):
         
-            if self.cmd.FLAG_terminal_size_changed or index == 0:
-                self.cmd.FLAG_terminal_size_changed = False
-                self.settings['iterate']['length_progress_bar'] = max(4, self.cmd.current_terminal_size.columns - 26 - 2 * len(str(len(iterable))))
-                buffer = ""
-
-            progress_bar_length = self.settings['iterate']['length_progress_bar']
-
-            update_frequency = len(iterable) // (progress_bar_length * 8) if len(iterable) >= progress_bar_length * 8 else 1
+            start_compute_timer = perf_counter()    
             
             if (index % update_frequency == 0 and index != len(iterable) - 1) or index == len(iterable) - 1:
                 index += 1
@@ -288,30 +369,37 @@ class Waiter:
 
                 precision = 5 - len(str(int(progress * 100))) - 1
                 if index != len(iterable):
-                    buffer = f"\r{start_iterate_code}Progress:  ┤{char_map[7] * filled_length}{char_map.get(remainder, '')}{' ' * unfilled_length}├ {progress * 100:.{precision}f}% | {index:0>{len(str(len(iterable)))}} / {len(iterable)}{self.cmd.get_reset_code()}"
-                    print(buffer, end="", flush=True)
+                    buffer = f"\r{start_iterate_code}Progress:  ┤{char_map[7] * filled_length}{char_map.get(remainder, '')}{' ' * unfilled_length}├ {progress * 100:.{precision}f}% | {index:0>{len(str(len(iterable)))}} / {len(iterable)}{self.cmd.get_reset_code()}\r"
+                    self.buffer.put((False, buffer))
                 else:
-                    print(f"\r{start_iterate_code}Completed! ┤{char_map[7] * progress_bar_length}├ {progress * 100:.{precision}f}% | {index:0^{len(str(len(iterable)))}} / {len(iterable)}{self.cmd.get_reset_code()}", end="\n", flush=True)
+                    buffer = f"\r{start_iterate_code}Completed! ┤{char_map[7] * progress_bar_length}├ {progress * 100:.{precision}f}% | {index:0^{len(str(len(iterable)))}} / {len(iterable)}{self.cmd.get_reset_code()}\n"
+                    self.buffer.put((True, buffer))
 
+            self.tot_compute_time += perf_counter() - start_compute_timer
             yield item
 
 
+    @time_function
     def log(self, *args):
         self.__write(*args, settings=self.settings['log'])
 
 
+    @time_function
     def successfull(self, *args):
         self.__write(*args, settings=self.settings['successfull'])
         
 
+    @time_function
     def warning(self, *args):
         self.__write(*args, settings=self.settings['warning'])
         
 
+    @time_function
     def error(self, *args):
         self.__write(*args, settings=self.settings['error'])
 
 
+    @time_function
     def custom_log(self, *args):
         self.__write(*args, settings=self.settings['custom'])
         
@@ -340,15 +428,17 @@ class Waiter:
 
         caller = f"[{f'{file_name}: {line_number} - {function_name}':^30}] " if settings['show_caller'] else ""
 
-        buffer = f"{combination_code}{time}{message_type}{caller}{reset_code}{message}"
-        print(buffer)
+        buffer = f"{combination_code}{time}{message_type}{caller}{reset_code}{message}\n"
+        self.buffer.put((True, buffer))
         
     
     def close(self):
+        self.log(f"Logging finished after: {(tot_program_timer := perf_counter() - self.start_time):.2f} seconds.")
+        self.log(f"Logging took {100 * self.tot_compute_time / tot_program_timer:.2f}% of the total compute time ({self.tot_compute_time:.2f}s).")
+        while not self.buffer.empty():
+            _, value = self.buffer.get()
+            print(f"{value}", flush=True)
         self.thread_manager.wait_for_threads()
-        print("\n")
-        self.log(f"Logging finished after: {perf_counter() - self.start_time:.2f} seconds.")
-        print("\n")
 
 
     def __call__(self, message:str = ""):
@@ -356,6 +446,7 @@ class Waiter:
         return self
 
 
+    @time_function
     def __enter__(self):
         self.start_timer_time = datetime.now()
         self.thread_manager.create_thread("timer", self.__print_timer)
@@ -363,26 +454,32 @@ class Waiter:
 
 
     def __print_timer(self):
+        name_len = self.settings['timer']['name_len']
         if not self.thread_manager.threads['timer'] is None:
             self.process_start = datetime.now()
             while getattr(self.thread_manager.threads['timer'], "do_run", True):
                 self.elapsed = (datetime.now() - self.start_timer_time).total_seconds()
 
-                interp_color = MathUtils.interp_oklch([int("0x4f", 16), int("0xff", 16), int("0x8f", 16)], [int("0xdc", 16), int("0x14", 16), int("0x3c", 16)], self.elapsed / 10)
+                interp_color = MathUtils.interp_oklch([int("0x4f", 16), int("0xff", 16), int("0x8f", 16)], [int("0xdc", 16), int("0x14", 16), int("0x3c", 16)], self.elapsed / self.settings['timer']['fast_execution_time_threshold'])
                 self.start_timer_code = self.cmd.get_foreground_color_code(*interp_color)
 
-                print(f"\r{self.start_timer_code}[{self.timing_message:^40}] ⟶ {self.elapsed:0>5.1f} sec {self.cmd.get_reset_code()}| Timer started at: {self.process_start.strftime("%H:%M:%S")}{self.cmd.get_reset_code()} ", end="")
+                buffer = f"\r{self.start_timer_code}[{self.timing_message:^{name_len}}] ⟶ {self.elapsed:0>5.1f} sec {self.cmd.get_reset_code()}| Timer started at: {self.process_start.strftime("%H:%M:%S")}{self.cmd.get_reset_code()} \r"
+                self.buffer.put((False, buffer))
                 sleep(self.thread_manager.RESPONSIVNESS_UPDATE_INTERVAL)
+        
 
-
+    @time_function
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.thread_manager.threads['timer'].do_run = False
         self.thread_manager.threads['timer'].join()
         del self.thread_manager.threads['timer']
+        name_len = self.settings['timer']['name_len']
         if not (self.settings['timer']['overwrite_fast_executions'] and self.elapsed < self.settings['timer']['fast_execution_time_threshold']):
-            print(f"\r{self.start_timer_code}[{self.timing_message:^40}] ⟶ {self.elapsed:0>5.1f} sec {self.cmd.get_reset_code()}| Timer finished at: {datetime.now().strftime("%H:%M:%S")}{self.cmd.get_reset_code()}", end=f'\n')
+            buffer = f"\r{self.start_timer_code}[{self.timing_message:^{name_len}}] ⟶ {self.elapsed:0>5.1f} sec {self.cmd.get_reset_code()}| Timer finished at: {datetime.now().strftime("%H:%M:%S")}{self.cmd.get_reset_code()}\n"
+            self.buffer.put((True, buffer))
         else:
-            print(f"\r{" " * 89}", end='\r')
+            buffer = f"\r{" " * 89}\r"
+            self.buffer.put((True, buffer))
 
 
 if __name__ == "__main__":
@@ -396,12 +493,12 @@ if __name__ == "__main__":
     w.error("File not found!")
     w.custom_log("This is a custom message.")
 
-    print("\n------\n")
+    for i in w.iterate(100):
+            sleep(0.05)
 
-    for i in w.iterate(5000):
-        sleep(0.001)
-
-    print("\n------\n")
+    for i in range(5):
+        sleep(1)
+        w.log(f"Logging some information... {i}")
 
     with w("Sleep operation (0.1 seconds)"):
         sleep(0.1)
@@ -409,12 +506,12 @@ if __name__ == "__main__":
         sleep(0.4)
     with w("Sleep operation (0.3 seconds)"):
         sleep(0.3)
-    with w("Sleep operation (9.0 seconds)"):
-        sleep(9)
-    with w("Sleep operation (2.0 seconds)"):
-        sleep(2)
-    with w("Sleep operation (3.0 seconds)"):
-        sleep(3)
+    with w("Sleep operation (0.9 seconds)"):
+        sleep(0.9)
+    with w("Sleep operation (0.2 seconds)"):
+        sleep(0.2)
+    with w("Sleep operation (0.3 seconds)"):
+        sleep(0.3)
 
 
     w.close()
