@@ -70,7 +70,7 @@ class ThreadManager:
     _instance = None
     _lock = threading.Lock()
     _running = True
-    RESPONSIVNESS_UPDATE_INTERVAL = 0.0001
+    RESPONSIVNESS_UPDATE_INTERVAL = 0.01
 
     def __new__(cls):
         if cls._instance is None:
@@ -163,7 +163,7 @@ class ThreadManager:
         self._running = False
         for thread in list(self.threads.values()):
             while thread.is_alive():
-                thread.join(timeout=1.0)
+                thread.join(timeout=0.01)
                 if not self._running:
                     break
 
@@ -304,6 +304,10 @@ class CMDApi:
         return f"{self.escape_start}{self.reset_code}{self.escape_end}"
 
 
+    @cache_ANSI_codes
+    def get_clear_remaining_line_code(self):
+        return f"{self.escape_start}K"
+
     def show_cursor(self):
         print("\033[?25h", end="")
     
@@ -412,7 +416,6 @@ class Waiter:
             start_compute_timer = perf_counter()    
             
             if (index % update_frequency == 0 and index != iterable_len - 1) or index == iterable_len - 1:
-                index += 1
                 progress = index / iterable_len
                 filled_length = int(progress_bar_length * progress)
                 remainder = int((progress_bar_length * progress - filled_length) * 8)
@@ -424,13 +427,9 @@ class Waiter:
                 precision = 5 - len(str(int(progress * 100))) - 1 
                 its = f" | ({iterations_per_second:.0f} it/s)"
         
-                if index != iterable_len:
-                    buffer = f"\r{start_iterate_code}Progress:  ┤{char_map[7] * filled_length}{char_map.get(remainder, '')}{' ' * unfilled_length}├ {progress * 100:.{precision}f}% | {index:0>{len(str(iterable_len))}} / {iterable_len}{its}{self.cmd.get_reset_code()}\r"
-                    self.buffer.put((False, buffer))
-                else:
-                    buffer = f"\r{start_iterate_code}Completed! ┤{char_map[7] * progress_bar_length}├ {progress * 100:.{precision}f}% | {index:0^{len(str(iterable_len))}} / {iterable_len}{its}{self.cmd.get_reset_code()}\n"
-                    self.buffer.put((True, buffer))
-
+                buffer = f"\r{start_iterate_code}Progress:  ┤{char_map[7] * filled_length}{char_map.get(remainder, '')}{' ' * unfilled_length}├ {progress * 100:.{precision}f}% | {index:0>{len(str(iterable_len))}} / {iterable_len}{its}{self.cmd.get_reset_code()}{self.cmd.get_clear_remaining_line_code()}\r"
+                self.buffer.put((False, buffer))
+            
             dt = perf_counter() - start_compute_timer
             self.tot_compute_time += dt
 
@@ -439,6 +438,20 @@ class Waiter:
             iteration_timer_start = perf_counter()
 
             yield item
+
+        index += 1
+        progress = index / iterable_len
+        filled_length = int(progress_bar_length * progress)
+        remainder = int((progress_bar_length * progress - filled_length) * 8)
+        unfilled_length = progress_bar_length - filled_length - 1
+
+        interp_color = MathUtils.interp_oklch(start_color, end_color, progress)
+        start_iterate_code = self.cmd.get_foreground_color_code(*interp_color)
+
+        precision = 5 - len(str(int(progress * 100))) - 1 
+        its = f" | ({iterations_per_second:.0f} it/s)"
+        buffer = f"\r{start_iterate_code}Completed! ┤{char_map[7] * progress_bar_length}├ {progress * 100:.{precision}f}% | {index:0^{len(str(iterable_len))}} / {iterable_len}{its}{self.cmd.get_reset_code()}{self.cmd.get_clear_remaining_line_code()}\n"
+        self.buffer.put((True, buffer))
 
 
     @time_function
@@ -499,7 +512,7 @@ class Waiter:
         self.log(f"Logging took {100 * self.tot_compute_time / tot_program_timer:.2f}% of the total compute time ({self.tot_compute_time:.2f}s).")
         while not self.buffer.empty():
             _, value = self.buffer.get()
-            print(f"{value}", flush=True)
+            print(f"{value}", flush=True, end="")
         self.cmd.show_cursor()
         self.thread_manager.wait_for_threads()
 
@@ -530,7 +543,7 @@ class Waiter:
                 interp_color = MathUtils.interp_oklch(start_color, end_color, self.elapsed / self.settings['timer']['fast_execution_time_threshold'])
                 self.start_timer_code = self.cmd.get_foreground_color_code(*interp_color)
 
-                buffer = f"\r{self.start_timer_code}[{self.timing_message:^{name_len}}] ⟶ {self.elapsed:0>5.1f} sec {self.cmd.get_reset_code()}| Timer started at: {self.process_start.strftime("%H:%M:%S")}{self.cmd.get_reset_code()} \r"
+                buffer = f"\r{self.start_timer_code}[{self.timing_message:^{name_len}}] ⟶ {self.elapsed:0>5.1f} sec {self.cmd.get_reset_code()}| Timer started at: {self.process_start.strftime("%H:%M:%S")}{self.cmd.get_reset_code()}{self.cmd.get_clear_remaining_line_code()}\r"
                 self.buffer.put((False, buffer))
                 sleep(self.thread_manager.RESPONSIVNESS_UPDATE_INTERVAL)
         
@@ -542,7 +555,7 @@ class Waiter:
         del self.thread_manager.threads['timer']
         name_len = self.settings['timer']['name_len']
         if not (self.settings['timer']['overwrite_fast_executions'] and self.elapsed < self.settings['timer']['fast_execution_time_threshold']):
-            buffer = f"\r{self.start_timer_code}[{self.timing_message:^{name_len}}] ⟶ {self.elapsed:0>5.1f} sec {self.cmd.get_reset_code()}| Timer finished at: {datetime.now().strftime("%H:%M:%S")}{self.cmd.get_reset_code()}\n"
+            buffer = f"\r{self.start_timer_code}[{self.timing_message:^{name_len}}] ⟶ {self.elapsed:0>5.1f} sec {self.cmd.get_reset_code()}| Timer finished at: {datetime.now().strftime("%H:%M:%S")}{self.cmd.get_reset_code()}{self.cmd.get_clear_remaining_line_code()}\n"
             self.buffer.put((True, buffer))
         else:
             buffer = f"\r{" " * 89}\r"
@@ -550,6 +563,23 @@ class Waiter:
 
 
 if __name__ == "__main__":
+
+    print("")
+    print("Start from here...")
+    piramid_size = 10
+    print("\n" * (piramid_size - 1), end="")
+    print(f"\033[{piramid_size - 1}A", end="") # Move up
+    print("\033[s", end="") # Save cursor position
+    for i in range(piramid_size):
+        for j in range(i):
+            print(f"{i}" * (j + 1))
+        sleep(0.5)
+
+        if i != piramid_size - 1:
+            print("\033[u", end="") # Restore cursor position
+
+    # quit()
+
     w = Waiter()
 
     w.settings['custom']['style'] = "italic"
@@ -560,8 +590,11 @@ if __name__ == "__main__":
     w.error("File not found!")
     w.custom_log("This is a custom message.")
 
-    for i in w.iterate(100):
-            sleep(0.05)
+    with w("Timing for loop"):
+        for i in w.iterate(50):
+            sleep(0.1)
+        for i in w.iterate(20):
+            sleep(0.1)
 
     for i in range(5):
         sleep(1)

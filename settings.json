@@ -43,7 +43,7 @@
         "overwrite_fast_executions" : false,
         "fast_execution_time_threshold" : 1,
         "name_len" : 60,
-        "start_color" : ["0x00", "0x00", "0x00"],
+        "start_color" : ["0xaa", "0xff", "0xaa"],
         "end_color" : ["0xff", "0xff", "0xff"]
     },
     "iterate" : {
