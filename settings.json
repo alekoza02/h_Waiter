@@ -1,0 +1,57 @@
+{
+    "log" : {
+        "fg_color": [-1, -1, -1],
+        "bg_color": [-1, -1, -1],
+        "style": null,
+        "name" : "INFO",
+        "show_current_time" : true,
+        "show_caller" : false
+    },
+    "successfull" : {
+        "fg_color": ["0x4f", "0xff", "0x8f"],
+        "bg_color": [-1, -1, -1],
+        "style": null,
+        "name" : "SUCCESS",
+        "show_current_time" : true,
+        "show_caller" : true
+    },
+    "warning" : {
+        "fg_color": ["0xeb", "0xc7", "0x15"],
+        "bg_color": [-1, -1, -1],
+        "style": null,
+        "name" : "WARNING",
+        "show_current_time" : true,
+        "show_caller" : true
+    },
+    "error" : {
+        "fg_color": ["0xdc", "0x14", "0x3c"],
+        "bg_color": [-1, -1, -1],
+        "style": null,
+        "name" : "ERROR",
+        "show_current_time" : true,
+        "show_caller" : true
+    },
+    "custom" : {
+        "fg_color": ["0x94", "0xb1", "0xff"],
+        "bg_color": [-1, -1, -1],
+        "style": null,
+        "name" : "CUSTOM",
+        "show_current_time" : true,
+        "show_caller" : true
+    },
+    "timer" : {
+        "overwrite_fast_executions" : false,
+        "fast_execution_time_threshold" : 1,
+        "name_len" : 60,
+        "start_color" : ["0x00", "0x00", "0x00"],
+        "end_color" : ["0xff", "0xff", "0xff"]
+    },
+    "iterate" : {
+        "length_progress_bar" : 40,
+        "start_color" : ["0x00", "0x38", "0xd1"],
+        "end_color" : ["0x94", "0xb1", "0xff"]
+    },
+    "general" : {
+        "flush_whole_history_on_size_change" : true
+    }
+}

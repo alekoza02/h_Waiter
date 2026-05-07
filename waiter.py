@@ -1,5 +1,7 @@
 import shutil
 import threading
+import os
+import types
 import sys
 from pathlib import Path
 from time import perf_counter, sleep
@@ -8,6 +10,10 @@ import math
 import re; ansi_escape = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 from queue import Queue
 import sys
+from itertools import tee
+import json
+import atexit
+import signal
 
 def cache_ANSI_codes(func, *args, **kwargs):
     cache = {}
@@ -51,6 +57,15 @@ class MathUtils:
         return tuple(int(max(0.0, min(255.0, 255.0 * (12.92 * c if c <= 0.0031308 else 1.055 * c ** (1/2.4) - 0.055)))) for c in (4.07674166 * l - 3.30771159 * m + 0.23096993 * s, -1.26843801 * l + 2.6097574 * m - 0.3413194 * s, -0.00419609 * l - 0.70341861 * m + 1.7076147 * s))
 
 
+    @staticmethod
+    def get_normalized_color(color):
+        if type(color) == str:
+            return int(color, 16)
+        elif type(color[0]) == int and any(c > 1 for c in color):
+            color = [c / 255 for c in color]
+        return color
+
+
 class ThreadManager:
     _instance = None
     _lock = threading.Lock()
@@ -62,8 +77,30 @@ class ThreadManager:
             with cls._lock:
                 if cls._instance is None:
                     cls._instance = super(ThreadManager, cls).__new__(cls)
-                    cls._instance.threads = {}
+                    cls._instance._initialized = False
         return cls._instance
+
+
+    def __init__(self):
+        if self._initialized:
+            return
+        
+        self._instance.threads = {}
+        
+        self._prev_excepthook = sys.excepthook
+        sys.excepthook = self._excepthook
+
+        atexit.register(self._cleanup)
+
+        self._prev_sigint = None
+        if threading.current_thread() is threading.main_thread():
+            current = signal.getsignal(signal.SIGINT)
+            if current != self._on_sigint:
+                self._prev_sigint = current
+            signal.signal(signal.SIGINT, self._on_sigint)
+
+        self._initialized = True
+
 
     def create_thread(self, thread_id, target, *args, **kwargs):
         thread = threading.Thread(target=target, args=args, kwargs=kwargs)
@@ -81,12 +118,58 @@ class ThreadManager:
         thread.start()
         return thread
     
-    def wait_for_threads(self):
+
+    def _on_sigint(self, sig, frame):
         self._running = False
-        for thread in self.threads.values():
-            if not thread is None and thread.is_alive():
-                thread.join()
-        self.threads.clear()
+        self._cleanup()
+
+        print("\033[?25h", end="")
+        
+        if callable(self._prev_sigint):
+            self._prev_sigint(sig, frame)
+        else:
+            raise KeyboardInterrupt
+
+
+    def _filter_traceback(self, tb):
+        library_file = os.path.abspath(__file__)
+
+        frames = []
+        current = tb
+        while current is not None:
+            if os.path.abspath(current.tb_frame.f_code.co_filename) != library_file:
+                frames.append(current)
+            current = current.tb_next
+
+        new_tb = None
+        for frame_tb in reversed(frames):
+            new_tb = types.TracebackType(
+                new_tb,
+                frame_tb.tb_frame,
+                frame_tb.tb_lasti,
+                frame_tb.tb_lineno
+            )
+        return new_tb
+
+
+    def _excepthook(self, exc_type, exc_value, tb):
+        print("\n")
+        # filtered_tb = self._filter_traceback(tb) # Might be needed in other Python versions, but heavy
+        exc_value.__traceback__ = self._filter_traceback(exc_value.__traceback__)
+        self._prev_excepthook(exc_type, exc_value, tb)
+
+
+    def _cleanup(self):
+        self._running = False
+        for thread in list(self.threads.values()):
+            while thread.is_alive():
+                thread.join(timeout=1.0)
+                if not self._running:
+                    break
+
+
+    def wait_for_threads(self):
+        self._cleanup()
 
 
 class CMDApi:
@@ -221,6 +304,14 @@ class CMDApi:
         return f"{self.escape_start}{self.reset_code}{self.escape_end}"
 
 
+    def show_cursor(self):
+        print("\033[?25h", end="")
+    
+    
+    def hide_cursor(self):
+        print("\033[?25l", end="")
+
+
 class Waiter:
 
     def __init__(self):
@@ -229,64 +320,13 @@ class Waiter:
         self.tot_compute_time = 0
 
         self.cmd = CMDApi()
+        self.cmd.hide_cursor()
         self.thread_manager = ThreadManager()
 
         self.history = []
         self.buffer = Queue()
 
-        self.settings = {
-            'log' : {
-                'fg_color': (-1, -1, -1),
-                'bg_color': (-1, -1, -1),
-                'style': None,
-                'name' : "INFO",
-                'show_current_time' : True,
-                'show_caller' : False
-            },
-            'successfull' : {
-                'fg_color': ("0x4f", "0xff", "0x8f"),
-                'bg_color': (-1, -1, -1),
-                'style': None,
-                'name' : "SUCCESS",
-                'show_current_time' : True,
-                'show_caller' : True
-            },
-            'warning' : {
-                'fg_color': ("0xeb", "0xc7", "0x15"),
-                'bg_color': (-1, -1, -1),
-                'style': None,
-                'name' : "WARNING",
-                'show_current_time' : True,
-                'show_caller' : True
-            },
-            'error' : {
-                'fg_color': ("0xdc", "0x14", "0x3c"),
-                'bg_color': (-1, -1, -1),
-                'style': None,
-                'name' : "ERROR",
-                'show_current_time' : True,
-                'show_caller' : True
-            },
-            'custom' : {
-                'fg_color': ("0x94", "0xb1", "0xff"),
-                'bg_color': (-1, -1, -1),
-                'style': None,
-                'name' : "CUSTOM",
-                'show_current_time' : True,
-                'show_caller' : True
-            },
-            'timer' : {
-                'overwrite_fast_executions' : False,
-                'fast_execution_time_threshold' : 1,
-                'name_len' : 60
-            },
-            'iterate' : {
-                'length_progress_bar' : 40
-            },
-            'general' : {
-                'flush_whole_history_on_size_change' : True
-            }
-        }
+        self.settings = json.load(open(Path(__file__).parent / "settings.json", "r"))
 
         self.thread_manager.create_thread('prompt_flush', self.__prompt_flush)
 
@@ -351,31 +391,53 @@ class Waiter:
         self.tot_compute_time += perf_counter() - start_compute_timer
 
         progress_bar_length = self.settings['iterate']['length_progress_bar']
-        update_frequency = len(iterable) // (progress_bar_length * 8) if len(iterable) >= progress_bar_length * 8 else 1
+
+        if hasattr(iterable, "__len__"):
+            iterable_len = len(iterable)
+        else:
+            iterable, tmp_gen = tee(iterable)
+            iterable_len = sum(1 for _ in tmp_gen)
+
+        update_frequency = iterable_len // (progress_bar_length * 8) if iterable_len >= progress_bar_length * 8 else 1
         
+        start_color = [int(color, 16) for color in self.settings["iterate"]["start_color"]]
+        end_color = [int(color, 16) for color in self.settings["iterate"]["end_color"]]
+
+        iterations_per_second = 0        
+        iteration_timer_start = -1
+
         for index, item in enumerate(iterable):
-        
+
+            iteration_timer_end = perf_counter()
             start_compute_timer = perf_counter()    
             
-            if (index % update_frequency == 0 and index != len(iterable) - 1) or index == len(iterable) - 1:
+            if (index % update_frequency == 0 and index != iterable_len - 1) or index == iterable_len - 1:
                 index += 1
-                progress = index / len(iterable)
+                progress = index / iterable_len
                 filled_length = int(progress_bar_length * progress)
                 remainder = int((progress_bar_length * progress - filled_length) * 8)
                 unfilled_length = progress_bar_length - filled_length - 1
 
-                interp_color = MathUtils.interp_oklch([int("0xdc", 16), int("0x14", 16), int("0x3c", 16)], [int("0x4f", 16), int("0xff", 16), int("0x8f", 16)], progress)
+                interp_color = MathUtils.interp_oklch(start_color, end_color, progress)
                 start_iterate_code = self.cmd.get_foreground_color_code(*interp_color)
 
-                precision = 5 - len(str(int(progress * 100))) - 1
-                if index != len(iterable):
-                    buffer = f"\r{start_iterate_code}Progress:  ┤{char_map[7] * filled_length}{char_map.get(remainder, '')}{' ' * unfilled_length}├ {progress * 100:.{precision}f}% | {index:0>{len(str(len(iterable)))}} / {len(iterable)}{self.cmd.get_reset_code()}\r"
+                precision = 5 - len(str(int(progress * 100))) - 1 
+                its = f" | ({iterations_per_second:.0f} it/s)"
+        
+                if index != iterable_len:
+                    buffer = f"\r{start_iterate_code}Progress:  ┤{char_map[7] * filled_length}{char_map.get(remainder, '')}{' ' * unfilled_length}├ {progress * 100:.{precision}f}% | {index:0>{len(str(iterable_len))}} / {iterable_len}{its}{self.cmd.get_reset_code()}\r"
                     self.buffer.put((False, buffer))
                 else:
-                    buffer = f"\r{start_iterate_code}Completed! ┤{char_map[7] * progress_bar_length}├ {progress * 100:.{precision}f}% | {index:0^{len(str(len(iterable)))}} / {len(iterable)}{self.cmd.get_reset_code()}\n"
+                    buffer = f"\r{start_iterate_code}Completed! ┤{char_map[7] * progress_bar_length}├ {progress * 100:.{precision}f}% | {index:0^{len(str(iterable_len))}} / {iterable_len}{its}{self.cmd.get_reset_code()}\n"
                     self.buffer.put((True, buffer))
 
-            self.tot_compute_time += perf_counter() - start_compute_timer
+            dt = perf_counter() - start_compute_timer
+            self.tot_compute_time += dt
+
+            if iteration_timer_start != -1:
+                iterations_per_second = 1 / (iteration_timer_end - iteration_timer_start)
+            iteration_timer_start = perf_counter()
+
             yield item
 
 
@@ -438,6 +500,7 @@ class Waiter:
         while not self.buffer.empty():
             _, value = self.buffer.get()
             print(f"{value}", flush=True)
+        self.cmd.show_cursor()
         self.thread_manager.wait_for_threads()
 
 
@@ -455,12 +518,16 @@ class Waiter:
 
     def __print_timer(self):
         name_len = self.settings['timer']['name_len']
+
+        start_color = [int(color, 16) for color in self.settings["timer"]["start_color"]]
+        end_color = [int(color, 16) for color in self.settings["timer"]["end_color"]]
+
         if not self.thread_manager.threads['timer'] is None:
             self.process_start = datetime.now()
             while getattr(self.thread_manager.threads['timer'], "do_run", True):
                 self.elapsed = (datetime.now() - self.start_timer_time).total_seconds()
 
-                interp_color = MathUtils.interp_oklch([int("0x4f", 16), int("0xff", 16), int("0x8f", 16)], [int("0xdc", 16), int("0x14", 16), int("0x3c", 16)], self.elapsed / self.settings['timer']['fast_execution_time_threshold'])
+                interp_color = MathUtils.interp_oklch(start_color, end_color, self.elapsed / self.settings['timer']['fast_execution_time_threshold'])
                 self.start_timer_code = self.cmd.get_foreground_color_code(*interp_color)
 
                 buffer = f"\r{self.start_timer_code}[{self.timing_message:^{name_len}}] ⟶ {self.elapsed:0>5.1f} sec {self.cmd.get_reset_code()}| Timer started at: {self.process_start.strftime("%H:%M:%S")}{self.cmd.get_reset_code()} \r"
