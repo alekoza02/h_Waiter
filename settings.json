@@ -62,6 +62,7 @@
     },
     "iterate" : {
         "length_progress_bar" : 40,
+        "style" : "blocks",
         "start_color" : ["0x00", "0x38", "0xd1"],
         "end_color" : ["0x94", "0xb1", "0xff"]
     },
@@ -70,6 +71,7 @@
         "log_file" : null,
         "min_level" : 0,
         "interactive" : "auto",
-        "capture_prints" : false
+        "capture_prints" : false,
+        "color" : "auto"
     }
 }

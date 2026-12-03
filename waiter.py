@@ -1,4 +1,5 @@
 import functools
+import itertools
 import shutil
 import threading
 import os
@@ -10,7 +11,7 @@ from time import perf_counter, sleep
 from datetime import datetime
 import math
 import re; ansi_escape = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
-from queue import Queue
+from queue import Queue, Empty
 import operator
 import json
 import atexit
@@ -81,6 +82,7 @@ class ThreadManager:
         
         self.threads = {}
         self._stop = threading.Event()
+        self.crash_hook = None  # called by the excepthook before the traceback is printed
         
         self._prev_excepthook = sys.excepthook
         sys.excepthook = self._excepthook
@@ -164,6 +166,12 @@ class ThreadManager:
 
 
     def _excepthook(self, exc_type, exc_value, tb):
+        # Tear the live region down first: the traceback must not be written under (and later erased with) it.
+        if self.crash_hook is not None:
+            try:
+                self.crash_hook()
+            except Exception:
+                pass
         print("\n", file=sys.__stdout__ or sys.stdout)
         # filtered_tb = self._filter_traceback(tb) # Might be needed in other Python versions, but heavy
         exc_value.__traceback__ = self._filter_traceback(exc_value.__traceback__)
@@ -190,6 +198,7 @@ class CMDApi:
     set_background_color = "48;2;"
     reset_code = "0"
     escape_end = "m"
+    color_enabled = True  # False: colour codes become "" (NO_COLOR); styles, cursor movement etc. still work
 
     def __init__(self):
         self.old_terminal_size = shutil.get_terminal_size()
@@ -247,7 +256,7 @@ class CMDApi:
             if r == -1 and g == -1 and b == -1:
                 return ""
             
-            return f"{self.escape_start}{self.set_foreground_color}{r};{g};{b}{self.escape_end}"
+            return f"{self.escape_start}{self.set_foreground_color}{r};{g};{b}{self.escape_end}" if self.color_enabled else ""
         except ValueError:
             return ""           
  
@@ -265,7 +274,7 @@ class CMDApi:
             if r == -1 and g == -1 and b == -1:
                 return ""
 
-            return f"{self.escape_start}{self.set_background_color}{r};{g};{b}{self.escape_end}"
+            return f"{self.escape_start}{self.set_background_color}{r};{g};{b}{self.escape_end}" if self.color_enabled else ""
         except ValueError:
             return ""           
 
@@ -318,6 +327,116 @@ class CMDApi:
     
     def hide_cursor(self):
         print("\033[?25l", end="")
+
+
+BAR_STYLES = {
+    "blocks": {"left": "┤", "right": "├", "fill": "█", "partials": "▏▎▍▌▋▊▉█", "empty": " ",
+               "spinner": "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", "ok": "✔", "fail": "✘"},
+    "ascii": {"left": "[", "right": "]", "fill": "#", "partials": "", "empty": "-",
+              "spinner": "|/-\\", "ok": "OK", "fail": "!!"},
+    "dots": {"left": "", "right": "", "fill": "●", "partials": "", "empty": "○",
+             "spinner": "⣾⣽⣻⢿⡿⣟⣯⣷", "ok": "✔", "fail": "✘"},
+}
+
+UNSIZED_UPDATE_INTERVAL = 0.05
+
+
+class _BarState:
+    """Smoothed speed and ETA of one progress bar, fed with (completed, time) samples."""
+    SMOOTHING = 0.3
+
+    def __init__(self, total, now):
+        self.total = total
+        self.start = now
+        self.last_completed = 0
+        self.last_time = now
+        self.rate = None
+
+    def update(self, completed, now):
+        """Returns (iterations per second, seconds left or None)."""
+        elapsed = now - self.last_time
+        if elapsed > 0 and completed > self.last_completed:
+            window_rate = (completed - self.last_completed) / elapsed
+            self.rate = window_rate if self.rate is None else self.SMOOTHING * window_rate + (1 - self.SMOOTHING) * self.rate
+            self.last_completed, self.last_time = completed, now
+        eta = (self.total - completed) / self.rate if (self.total and self.rate) else None
+        return self.rate or 0.0, eta
+
+
+def _tracked(iterable, report, bar_length, live=True, min_interval=0.0, clock=perf_counter):
+    """
+    Yield the items of `iterable` and call report(kind, completed, total, now) while doing so:
+    "start" once, before the first item (always: it gives the bar its start time, even when nothing is drawn),
+    "update" (throttled, only if `live`), "final" once everything was consumed, or "abort" if the
+    generator is closed early (break / exception), so the owner can remove its bar.
+    The iterable is never consumed to count it: len(), then length_hint(), else total=None.
+    """
+    if type(iterable) == int:
+        iterable = range(iterable)
+    elif type(iterable) == float:
+        iterable = range(int(iterable))
+
+    try:
+        total = len(iterable)
+    except TypeError:
+        total = operator.length_hint(iterable, 0) or None
+
+    update_frequency = max(1, total // (bar_length * 8)) if total else 1
+    interval = min_interval if total else max(min_interval, UNSIZED_UPDATE_INTERVAL)
+    completed = 0
+    last_sent = None
+    finished = False
+    report("start", 0, total, clock())
+    try:
+        for item in iterable:
+            if live:
+                now = clock()
+                due = completed % update_frequency == 0 if total else True
+                is_last = bool(total) and completed == total - 1
+                if last_sent is None or is_last or (due and now - last_sent >= interval):
+                    last_sent = now
+                    report("update", completed, total, now)
+            yield item
+            completed += 1
+        finished = True
+        report("final", completed, total, clock())
+    finally:
+        if not finished:
+            report("abort", completed, total, clock())
+
+
+class _Spinner:
+    """Context manager returned by Waiter.spinner(): an animated line while the block runs."""
+    INTERVAL = 0.08
+
+    def __init__(self, waiter, label):
+        self._waiter = waiter
+        self.label = label  # may be changed while the spinner runs
+
+    def __enter__(self):
+        self._slot = f"spinner-{next(self._waiter._slot_ids)}"
+        self._start = perf_counter()
+        if self._waiter.interactive:
+            self._waiter._put_live(self._slot, self._render)
+        return self
+
+    def _render(self):
+        waiter = self._waiter
+        elapsed = perf_counter() - self._start
+        frames = waiter._bar_style()["spinner"]
+        frame = frames[int(elapsed / self.INTERVAL) % len(frames)]
+        color = waiter.cmd.get_foreground_color_code(*waiter._rgb(waiter.settings["iterate"]["end_color"]))
+        return f"{color}{frame}{waiter.cmd.get_reset_code()} {self.label} {elapsed:.1f}s"
+
+    def __exit__(self, exc_type, exc_value, traceback_):
+        waiter = self._waiter
+        elapsed = perf_counter() - self._start
+        ok = exc_type is None
+        color = waiter.cmd.get_foreground_color_code(*waiter.settings["successfull" if ok else "error"]["fg_color"])
+        mark = waiter._bar_style()["ok" if ok else "fail"]
+        outcome = f"{self.label} ⟶ {elapsed:.1f} sec" if ok else f"{self.label} failed after {elapsed:.1f} sec"
+        waiter._put_finish(self._slot, f"{color}{mark}{waiter.cmd.get_reset_code()} {outcome}\n")
+        return False
 
 
 class _StdoutCapture:
@@ -391,11 +510,29 @@ class Waiter:
 
         if interactive is None:
             interactive = self.settings['general'].get('interactive', "auto")
-        self.interactive = sys.stdout.isatty() if interactive == "auto" else bool(interactive)
+        if interactive == "auto":
+            # FORCE_COLOR (https://force-color.org) asks for the animated output even when stdout is not a TTY.
+            interactive = sys.stdout.isatty() or os.environ.get("FORCE_COLOR", "") not in ("", "0")
+        self.interactive = bool(interactive)
+
+        # NO_COLOR (https://no-color.org) wins over everything: no colour codes, the animation stays.
+        color = self.settings['general'].get('color', "auto")
+        color_enabled = not os.environ.get("NO_COLOR") if color == "auto" else bool(color)
 
         self.cmd = CMDApi()
+        self.cmd.color_enabled = color_enabled
         if self.interactive:
             self.cmd.hide_cursor()
+
+        self._bar_style()  # fail early on an unknown `iterate.style`
+
+        # The "live region": lines redrawn in place at the bottom of the terminal (progress bars, spinners, the
+        # timer...). Everything else is printed above it. Touched only by the flush thread (and by _finalize).
+        self._live = {}
+        self._region_drawn = []
+        self._slot_ids = itertools.count(1)
+        self._active_bars = set()
+        self._bars_lock = threading.Lock()
 
         log_file = log_file or self.settings['general'].get('log_file')
         self._log_file = open(log_file, "a", encoding="utf-8") if log_file else None
@@ -410,6 +547,7 @@ class Waiter:
         self._out = sys.stdout
         self._capture = None
 
+        self.thread_manager.crash_hook = self._finalize
         self.thread_manager.create_thread('prompt_flush', self.__prompt_flush)
 
         if capture_prints is None:
@@ -435,22 +573,111 @@ class Waiter:
             self._log_file.flush()
 
 
-    def __emit_plain(self, save, output):
-        # Non-interactive output: only lines that stay on screen, without colours or \r redraws.
-        if not save:
+    def _put_line(self, text):
+        """A permanent line (ends with a newline): printed above the live region and kept in the history."""
+        self.buffer.put(("line", text))
+
+
+    def _put_live(self, slot, value):
+        """Create / replace a live line. `value` is a string or a zero-argument callable (evaluated on every tick)."""
+        self.buffer.put(("live", slot, value))
+
+
+    def _put_finish(self, slot, text=None):
+        """Remove a live line and, if `text` is given, leave it behind as a permanent line."""
+        self.buffer.put(("finish", slot, text))
+
+
+    def _rgb(self, hex_color):
+        return [int(channel, 16) for channel in hex_color]
+
+
+    def _bar_style(self):
+        name = self.settings['iterate'].get('style', "blocks")
+        try:
+            return BAR_STYLES[name]
+        except KeyError:
+            raise ValueError(f"Unknown bar style '{name}', expected one of {list(BAR_STYLES)}") from None
+
+
+    def __fit(self, text, width, reset):
+        # One column less than the terminal: a line that fills the last column can auto-wrap and break the line count.
+        text = text.replace("\r", "").rstrip("\n")
+        return f"{self.cmd.truncate_fast(text, max(width - 1, 1))}{reset}"
+
+
+    def __emit_plain(self, text):
+        # Non-interactive output: no colours, no redraws.
+        plain = ansi_escape.sub("", text).replace("\r", "")
+        if plain.strip():
+            print(plain.rstrip("\n"), flush=True, file=self._out)
+
+
+    def __region(self, width, height, reset):
+        lines = []
+        for value in list(self._live.values()):
+            try:
+                text = value() if callable(value) else value
+            except Exception:
+                continue  # a broken renderer must not take the flush thread down
+            if text:
+                lines.append(self.__fit(text, width, reset))
+        return lines[-max(height - 1, 1):]
+
+
+    def __draw(self, perm_lines, width, height, reset):
+        """Erase the live region, print the new permanent lines, draw the region again (one write: no flicker)."""
+        region = self.__region(width, height, reset)
+        if not perm_lines and region == self._region_drawn:
             return
-        text = ansi_escape.sub("", output).replace("\r", "")
-        if text.strip():
-            print(text.rstrip("\n"), flush=True, file=self._out)
+
+        out = []
+        if self._region_drawn:
+            up = len(self._region_drawn) - 1  # the cursor rests at the end of the region's last line
+            out.append("\r" + (f"\033[{up}A" if up else "") + "\033[J")
+        out.extend(self.__fit(text, width, reset) + "\n" for text in perm_lines)
+        out.append("\n".join(region))
+        print("".join(out), end="", flush=True, file=self._out)
+        self._region_drawn = region
 
 
-    def __emit(self, output, terminal_width, reset_code):
-        # Split off the single trailing newline / carriage return first, so truncation can never eat visible text.
-        ending = ""
-        if output.endswith(("\n", "\r")):
-            ending = output[-1]
-            output = output[:-1]
-        print(f"{self.cmd.truncate_fast(output, terminal_width)}{reset_code}", end=ending, flush=True, file=self._out)
+    def __redraw_all(self, width, height, reset):
+        history_slice = slice(None, None) if self.settings['general']['flush_whole_history_on_size_change'] else slice(-height, None)
+        lines = "".join(self.__fit(text, width, reset) + "\n" for text in self.history[history_slice])
+        print("\033c\033[?25l" + lines, end="", flush=True, file=self._out)  # "\033c" also shows the cursor again
+        self._region_drawn = []
+
+
+    def __tick(self, width, height, reset):
+        """Apply every queued message, then update the screen (or the plain output) once."""
+        permanent = []
+        while True:
+            try:
+                message = self.buffer.get_nowait()
+            except Empty:
+                break
+            kind = message[0]
+            if kind == "line":
+                permanent.append(message[1])
+            elif kind == "live":
+                if message[2] is None:
+                    self._live.pop(message[1], None)
+                else:
+                    self._live[message[1]] = message[2]
+            elif kind == "finish":
+                self._live.pop(message[1], None)
+                if message[2]:
+                    permanent.append(message[2])
+
+        if self.interactive:
+            self.__draw(permanent, width, height, reset)
+        else:
+            for text in permanent:
+                self.__emit_plain(text)
+
+        for text in permanent:
+            self.history.append(text)
+            self.__to_file(text)
 
 
     def __prompt_flush(self):
@@ -461,28 +688,14 @@ class Waiter:
         while self.thread_manager._running:
 
             try:
-                terminal_width = self.cmd.current_terminal_size.columns
-                terminal_height = self.cmd.current_terminal_size.lines
-
-                history_slice = slice(None, None) if self.settings['general']['flush_whole_history_on_size_change'] else slice(-terminal_height, None)
+                size = self.cmd.current_terminal_size
 
                 if self.cmd.FLAG_terminal_size_changed:
                     self.cmd.FLAG_terminal_size_changed = False
                     if self.interactive:
-                        print("\033c", end="", file=self._out)
-                        for output in self.history[history_slice]:
-                            self.__emit(output, terminal_width, cached_reset_code)
+                        self.__redraw_all(size.columns, size.lines, cached_reset_code)
 
-                while not self.buffer.empty():
-                    save, output = self.buffer.get()
-                    if self.interactive:
-                        self.__emit(output, terminal_width, cached_reset_code)
-                    else:
-                        self.__emit_plain(save, output)
-
-                    if save:
-                        self.history.append(output)
-                        self.__to_file(output)
+                self.__tick(size.columns, size.lines, cached_reset_code)
             except Exception:
                 # Keep the flush thread alive: a dead thread silently stops all output.
                 if not error_reported:
@@ -495,8 +708,7 @@ class Waiter:
     # Messages below general.min_level (a number, or one of these names) are dropped.
     LEVELS = {"log": 10, "successfull": 20, "custom": 20, "warning": 30, "error": 40}
 
-    PROGRESS_CHARS = "▏▎▍▌▋▊▉█"
-    UNSIZED_UPDATE_INTERVAL = 0.05
+    MIN_BAR_LENGTH = 10
 
 
     @staticmethod
@@ -509,98 +721,103 @@ class Waiter:
         return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
 
 
-    def __format_progress(self, completed, total, rate, final, start_color, end_color, eta=None):
-        '''
-        Builds one progress line.
+    @staticmethod
+    def _format_rate(rate):
+        return f"{rate:.0f}" if rate >= 10 else f"{rate:.1f}"
+
+
+    def _format_progress(self, completed, total, rate, eta, elapsed, final, desc=None, prefix=""):
+        """
+        One progress line (no newline, no cursor codes).
         total=None means "unknown size": counter and rate only, no bar / percentage / ETA.
-        eta is the estimated seconds left (None while it can't be estimated yet); it is not shown on the final line.
-        '''
-        label = "Completed!" if final else "Progress: "
-        its = f" | ({rate:.0f} it/s)"
-        tail = f"{self.cmd.get_reset_code()}{self.cmd.get_clear_remaining_line_code()}"
-        ending = "\n" if final else "\r"
+        eta: estimated seconds left, None while it can't be estimated yet (not shown on the final line, which
+        shows the total time and the average speed instead).
+        """
+        style = self._bar_style()
+        start_color, end_color = (self._rgb(self.settings["iterate"][key]) for key in ("start_color", "end_color"))
+        head = (f"{desc}: Completed!" if desc else "Completed!") if final else (f"{desc}: " if desc else "Progress: ")
+        its = f" | ({'avg ' if final else ''}{self._format_rate(rate)} it/s)"
+        extra = f" | took {self._format_duration(elapsed)}" if final else (f" | ETA {self._format_duration(eta)}" if total else "")
 
         if total is None:
             code = self.cmd.get_foreground_color_code(*start_color)
-            return f"\r{code}{label} {completed}{its}{tail}{ending}"
+            return f"{prefix}{code}{head} {completed}{its}{extra}{self.cmd.get_reset_code()}"
 
-        bar_length = self.settings['iterate']['length_progress_bar']
+        configured_length = self.settings['iterate']['length_progress_bar']
         progress = min(completed / total, 1.0) if total else 1.0
-
-        if final:
-            bar = self.PROGRESS_CHARS[7] * bar_length
-        else:
-            filled_length = int(bar_length * progress)
-            remainder = int((bar_length * progress - filled_length) * 8)
-            unfilled_length = bar_length - filled_length - 1
-            bar = f"{self.PROGRESS_CHARS[7] * filled_length}{self.PROGRESS_CHARS[remainder]}{' ' * max(unfilled_length, 0)}"
-
         code = self.cmd.get_foreground_color_code(*MathUtils.interp_oklch(start_color, end_color, progress))
         precision = 5 - len(str(int(progress * 100))) - 1
         counter = f"{completed:0>{len(str(total))}} / {total}"
-        eta_text = "" if final else f" | ETA {self._format_duration(eta)}"
-        return f"\r{code}{label} ┤{bar}├ {progress * 100:.{precision}f}% | {counter}{its}{eta_text}{tail}{ending}"
 
-
-    def iterate(self, iterable):
-
-        start_compute_timer = perf_counter()
-
-        if type(iterable) == int:
-            iterable = range(iterable)
-
-        if type(iterable) == float:
-            iterable = range(int(iterable))
-
-        progress_bar_length = self.settings['iterate']['length_progress_bar']
-
-        # Never consume the iterable just to count it: use len(), then length_hint(), else run "unsized".
-        try:
-            total = len(iterable)
-        except TypeError:
-            total = operator.length_hint(iterable, 0) or None
-
-        update_frequency = max(1, total // (progress_bar_length * 8)) if total else 1
-
-        start_color = [int(color, 16) for color in self.settings["iterate"]["start_color"]]
-        end_color = [int(color, 16) for color in self.settings["iterate"]["end_color"]]
-
-        iterations_per_second = 0
-        iteration_timer_start = -1
-        last_update = -1
-        completed = 0
-
-        self.tot_compute_time += perf_counter() - start_compute_timer
-        loop_start = perf_counter()
-
-        for item in iterable:
-
-            iteration_timer_end = perf_counter()
-            start_compute_timer = iteration_timer_end
-
-            if not self.interactive:
-                should_update = False
-            elif total:
-                should_update = completed % update_frequency == 0 or completed == total - 1
+        def build(bar_length):
+            if final:
+                bar = style["fill"] * bar_length
             else:
-                should_update = iteration_timer_end - last_update >= self.UNSIZED_UPDATE_INTERVAL
+                filled_length = int(bar_length * progress)
+                if style["partials"]:
+                    remainder = int((bar_length * progress - filled_length) * 8)
+                    bar = f"{style['fill'] * filled_length}{style['partials'][remainder]}{style['empty'] * max(bar_length - filled_length - 1, 0)}"
+                else:
+                    bar = f"{style['fill'] * filled_length}{style['empty'] * (bar_length - filled_length)}"
+            return f"{prefix}{code}{head} {style['left']}{bar}{style['right']} {progress * 100:.{precision}f}% | {counter}{its}{extra}{self.cmd.get_reset_code()}"
 
-            if should_update:
-                last_update = iteration_timer_end
-                # Average speed since the start (not the last iteration): much steadier than the instantaneous it/s.
-                eta = (iteration_timer_end - loop_start) / completed * (total - completed) if total and completed else None
-                self.buffer.put((False, self.__format_progress(completed, total, iterations_per_second, False, start_color, end_color, eta)))
+        line = build(configured_length)
+        if self.interactive:
+            # Shrink the bar, not the numbers next to it (ETA, time...), when the terminal is too narrow for the line.
+            excess = len(ansi_escape.sub("", line)) - (self.cmd.current_terminal_size.columns - 1)
+            if excess > 0 and configured_length > self.MIN_BAR_LENGTH:
+                line = build(max(self.MIN_BAR_LENGTH, configured_length - excess))
+        return line
 
+
+    def iterate(self, iterable, desc=None, leave=None):
+        """
+        Yield the items of `iterable` (a list, a range, an int, a generator...) and show a progress bar.
+        Bars can be nested: every loop gets its own line.
+        desc: text shown instead of "Progress".
+        leave: keep the finished bar on screen as a permanent line. Default: only for the outermost loop, so an inner
+        loop does not print a "Completed!" line on every pass of the outer one.
+        """
+        self._bar_style()
+        slot = f"bar-{next(self._slot_ids)}"
+        with self._bars_lock:
+            nested = bool(self._active_bars)
+            self._active_bars.add(slot)
+        if leave is None:
+            leave = not nested
+
+        state = None
+
+        def report(kind, completed, total, now):
+            nonlocal state
+            start_compute_timer = perf_counter()
+            if kind == "start":
+                state = _BarState(total, now)
+                return
+            elapsed = now - state.start
+            if kind == "update":
+                rate, eta = state.update(completed, now)
+                self._put_live(slot, self._format_progress(completed, total, rate, eta, elapsed, False, desc))
+            elif kind == "final":
+                average = completed / elapsed if elapsed > 0 else 0.0
+                self._put_finish(slot, self._format_progress(completed, total, average, None, elapsed, True, desc) + "\n" if leave else None)
+            else:
+                self._put_finish(slot)
             self.tot_compute_time += perf_counter() - start_compute_timer
 
-            if iteration_timer_start != -1 and iteration_timer_end > iteration_timer_start:
-                iterations_per_second = 1 / (iteration_timer_end - iteration_timer_start)
-            iteration_timer_start = perf_counter()
+        try:
+            yield from _tracked(iterable, report, self.settings['iterate']['length_progress_bar'], live=self.interactive)
+        finally:
+            with self._bars_lock:
+                self._active_bars.discard(slot)
 
-            yield item
-            completed += 1
 
-        self.buffer.put((True, self.__format_progress(completed, total, iterations_per_second, True, start_color, end_color)))
+    def spinner(self, label="Working"):
+        """
+        `with w.spinner("Downloading"):` shows an animated line while the block runs, then leaves a
+        "✔ Downloading ⟶ 3.2 sec" line behind ("✘ ... failed after" if the block raised).
+        """
+        return _Spinner(self, label)
 
 
     @time_function
@@ -668,7 +885,7 @@ class Waiter:
         caller = f"[{f'{file_name}: {line_number} - {function_name}':^30}] " if settings['show_caller'] else ""
 
         buffer = f"{combination_code}{time}{message_type}{caller}{reset_code}{message}\n"
-        self.buffer.put((True, buffer))
+        self._put_line(buffer)
         
     
     def close(self):
@@ -687,25 +904,28 @@ class Waiter:
             return
         self._closed = True
 
+        if self.thread_manager.crash_hook == self._finalize:
+            self.thread_manager.crash_hook = None
+
         self.thread_manager.wait_for_threads()
         if self._capture is not None:
             self._capture.flush_pending()
-        while not self.buffer.empty():
-            save, value = self.buffer.get()
+
+        try:
+            size = self.cmd.current_terminal_size
+            reset = self.cmd.get_reset_code()
+            self.__tick(size.columns, size.lines, reset)
+            if self.interactive:  # whatever is still live (an abandoned bar...) goes away
+                self._live.clear()
+                self.__draw([], size.columns, size.lines, reset)
+        finally:
+            if self._capture is not None:
+                if sys.stdout is self._capture:  # don't undo a redirect somebody else installed after us
+                    sys.stdout = self._out
+                self._capture = None
+
             if self.interactive:
-                print(f"{value}", flush=True, end="", file=self._out)
-            else:
-                self.__emit_plain(save, value)
-            if save:
-                self.__to_file(value)
-
-        if self._capture is not None:
-            if sys.stdout is self._capture:  # don't undo a redirect somebody else installed after us
-                sys.stdout = self._out
-            self._capture = None
-
-        if self.interactive:
-            self.cmd.show_cursor()
+                self.cmd.show_cursor()
 
         if self._log_file is not None:
             self._log_file.close()
@@ -769,14 +989,14 @@ class Waiter:
     def __print_timer(self):
         name_len = self.settings['timer']['name_len']
         stop = self._timer_stop
+        reset = self.cmd.get_reset_code()
 
         while self.thread_manager._running and not stop.is_set():
             self.elapsed = (datetime.now() - self.start_timer_time).total_seconds()
             self.start_timer_code = self.__timer_color(self.elapsed)
 
             if self.interactive:
-                buffer = f"\r{self.start_timer_code}[{self.timing_message:^{name_len}}] ⟶ {self.elapsed:0>5.1f} sec {self.cmd.get_reset_code()}| Timer started at: {self.process_start.strftime('%H:%M:%S')}{self.cmd.get_reset_code()}{self.cmd.get_clear_remaining_line_code()}\r"
-                self.buffer.put((False, buffer))
+                self._put_live("timer", f"{self.start_timer_code}[{self.timing_message:^{name_len}}] ⟶ {self.elapsed:0>5.1f} sec {reset}| Timer started at: {self.process_start.strftime('%H:%M:%S')}{reset}")
             stop.wait(self.thread_manager.RESPONSIVNESS_UPDATE_INTERVAL)
 
 
@@ -792,12 +1012,11 @@ class Waiter:
         self.start_timer_code = self.__timer_color(self.elapsed)
 
         name_len = self.settings['timer']['name_len']
+        reset = self.cmd.get_reset_code()
         if not (self.settings['timer']['overwrite_fast_executions'] and self.elapsed < self.settings['timer']['fast_execution_time_threshold']):
-            buffer = f"\r{self.start_timer_code}[{self.timing_message:^{name_len}}] ⟶ {self.elapsed:0>5.1f} sec {self.cmd.get_reset_code()}| Timer finished at: {datetime.now().strftime('%H:%M:%S')}{self.cmd.get_reset_code()}{self.cmd.get_clear_remaining_line_code()}\n"
-            self.buffer.put((True, buffer))
+            self._put_finish("timer", f"{self.start_timer_code}[{self.timing_message:^{name_len}}] ⟶ {self.elapsed:0>5.1f} sec {reset}| Timer finished at: {datetime.now().strftime('%H:%M:%S')}{reset}\n")
         else:
-            buffer = "\r" + " " * 89 + "\r"
-            self.buffer.put((True, buffer))
+            self._put_finish("timer")
 
 
 if __name__ == "__main__":
