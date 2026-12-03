@@ -48,7 +48,38 @@ w.close()                                                 # prints a summary of 
 - **Log file**: `Waiter(log_file="run.log")` (or `general.log_file`) also writes a plain-text copy: no colours, no progress ticks, only the lines that stay on screen.
 - **Plain output when not on a terminal**: when stdout is a pipe or a file (CI logs, `| tee`), output is plain lines without colours, bars or cursor codes. Control it with `Waiter(interactive=True/False)` or `general.interactive` (`"auto"` by default). The `FORCE_COLOR` environment variable makes `"auto"` choose the animated output anyway.
 - **`NO_COLOR`**: if the environment variable is set to anything, no colour codes are emitted (the animation stays). It wins over `FORCE_COLOR`. `general.color` (`"auto"`, `true`, `false`) overrides it.
+- **Multiprocessing**: worker processes report to the parent's `Waiter`, which draws all their bars and log lines in one place (see below).
 - **Safe shutdown**: `close()` is optional and idempotent. On exit, Ctrl+C or an uncaught exception, pending output is flushed, the live lines are removed, the cursor is restored and only then the traceback is printed (without the library's own frames). A new `Waiter` can be created after `close()`.
+
+## Multiprocessing
+
+Worker processes must not write to the terminal themselves, so they send their logs and progress to the parent, which draws everything (one bar per worker task, tagged with the worker's name, next to the parent's own bars and status line):
+
+```python
+import multiprocessing
+from time import sleep
+from waiter import Waiter, get_worker, init_worker
+
+def job(n):
+    worker = get_worker()                                   # the handle bound to this process by init_worker
+    worker.warning(f"job {n} started")                      # also log, successfull, error, custom_log
+    for _ in worker.iterate(range(20), desc=f"job {n}"):    # a bar in the parent, labelled [worker-1]...
+        sleep(0.05)
+    return n * 2
+
+if __name__ == "__main__":
+    w = Waiter()
+    with multiprocessing.Pool(4, initializer=init_worker, initargs=(w.remote(capture_prints=True),)) as pool:
+        results = pool.map(job, range(10))
+    w.close()                                               # after the workers are done
+    print(results)
+```
+
+- The handle (`w.remote()`) can only be handed to a process when it is created: `Pool(initializer=init_worker, initargs=(w.remote(),))`, or `Process(target=..., args=(w.remote(),))` with `init_worker(remote)` as the first line of the target. It cannot travel as an argument of a task (`pool.map(job, [handle, ...])` raises a `RuntimeError`, like it does for a `multiprocessing.Queue`).
+- Workers get `log`, `successfull`, `warning`, `error`, `custom_log` and `iterate(iterable, desc=None, leave=True)`. They follow the parent's log level, colours, bar style and log file, and a log line shows the worker's own file, line and function. `w.remote(name="loader")` sets the label (default `worker-N`).
+- `w.remote(capture_prints=True)` also sends the workers' `print()` calls to the parent; without it they write straight to the terminal, in the middle of the live lines.
+- Messages are written to a synchronous pipe, so a worker's last message is not lost when the pool is terminated (`with Pool(...)` does that on exit), and reporting never raises in a worker: if the parent is gone the calls are dropped. Call `w.close()` after the workers have finished, not while they are still reporting.
+- Developed and tested with the Windows `spawn` start method.
 
 ## Configuration
 

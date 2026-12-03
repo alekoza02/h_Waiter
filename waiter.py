@@ -1,5 +1,6 @@
 import functools
 import itertools
+import multiprocessing
 import shutil
 import threading
 import os
@@ -440,6 +441,12 @@ class _Spinner:
         return False
 
 
+def _visible_line(line):
+    """What a line shows once carriage-return redraws (progress bars of other libraries) are applied: its last piece."""
+    segments = [part for part in line.split("\r") if part]
+    return segments[-1] if segments else ""
+
+
 class _StdoutCapture:
     '''File-like object that sends everything written to it, line by line, to a Waiter.'''
 
@@ -478,6 +485,138 @@ class _StdoutCapture:
 
     def __getattr__(self, name):  # isatty(), encoding, fileno()... behave like the real stdout
         return getattr(self._real, name)
+
+
+class _Channel:
+    """
+    One-way pipe from any number of worker processes to the parent: a Pipe plus a write lock.
+    Unlike multiprocessing.Queue (whose background feeder thread may still hold messages when a Pool is
+    terminated) a send is in the pipe when it returns, so a worker's last message is never lost.
+    Like a Queue it can only be handed to a process when that process is created
+    (Process(args=...) or Pool(initargs=...)), not through the arguments of a task.
+    """
+
+    def __init__(self):
+        self._reader, self._writer = multiprocessing.Pipe(duplex=False)
+        self._lock = multiprocessing.Lock()
+
+    def send(self, message):
+        with self._lock:
+            self._writer.send(message)
+
+    def poll(self, timeout=0.0):
+        return self._reader.poll(timeout)
+
+    def recv(self):
+        return self._reader.recv()
+
+
+def _process_label():
+    process = multiprocessing.current_process()
+    match = re.search(r"PoolWorker-(\d+)$", process.name)
+    return f"worker-{match.group(1)}" if match else process.name
+
+
+class RemoteWaiter:
+    """
+    The worker-process side of a Waiter, from `Waiter.remote()`: the same log methods and `iterate`, but nothing
+    is drawn here. Every call is sent to the parent process, which renders it among its own output.
+    Reporting never raises: if the parent is gone, the calls are silently dropped.
+    """
+
+    def __init__(self, channel, name=None, live=True, capture_prints=False):
+        self._channel = channel
+        self._name = name
+        self._live = live
+        self.capture_prints = capture_prints
+        self._bars = 0
+        self._capture = None
+
+    @property
+    def name(self):
+        """How the parent labels this worker; by default "worker-N" for pool workers."""
+        return self._name or _process_label()
+
+    @name.setter
+    def name(self, value):
+        self._name = value
+
+    def _send(self, *message):
+        try:
+            self._channel.send(message)
+        except (OSError, ValueError, EOFError):  # a progress report must never crash the worker
+            pass
+
+    def _log(self, key, args):
+        frame = sys._getframe(2)  # _log <- log / warning / ... <- the caller
+        self._send("log", key, " ".join(map(str, args)), (frame.f_code.co_name, frame.f_code.co_filename, frame.f_lineno), self.name)
+
+    def log(self, *args):
+        self._log("log", args)
+
+    def successfull(self, *args):
+        self._log("successfull", args)
+
+    def warning(self, *args):
+        self._log("warning", args)
+
+    def error(self, *args):
+        self._log("error", args)
+
+    def custom_log(self, *args):
+        self._log("custom", args)
+
+    def _print_line(self, line, caller):  # called by _StdoutCapture
+        self._send("log", "print", _visible_line(line), caller, self.name)
+
+    def start_capture(self):
+        """Send every print() of this process to the parent (see init_worker)."""
+        if self._capture is None:
+            self._capture = _StdoutCapture(self, sys.stdout)
+            sys.stdout = self._capture
+
+    def iterate(self, iterable, desc=None, leave=True):
+        """Like Waiter.iterate: the parent draws the bar (with this worker's name) and keeps its speed / ETA."""
+        self._bars += 1
+        key = (os.getpid(), id(self), self._bars)
+
+        def report(kind, completed, total, now):
+            self._send("bar", kind, key, self.name, desc, completed, total, now, leave)
+
+        # 0.05 s between reports: a very fast loop must not flood the pipe (the first and last item always get through).
+        # Timestamps are only ever compared with each other (same bar, same process), so perf_counter is fine here.
+        yield from _tracked(iterable, report, 40, live=self._live, min_interval=0.05)
+
+
+_worker = None
+
+
+def init_worker(remote):
+    """
+    Call this first thing in every worker process, to bind it to the parent's Waiter:
+
+        w = Waiter()
+        with multiprocessing.Pool(4, initializer=init_worker, initargs=(w.remote(),)) as pool: ...
+
+    (or call it at the top of a `multiprocessing.Process` target). The handle can only travel through
+    `initargs` / `Process(args=...)`, not through the arguments of a task. Inside the workers `get_worker()`
+    returns it.
+    """
+    global _worker
+    _worker = remote
+    if ThreadManager._instance is not None:  # forked worker: don't let the parent's crash hook run in this process
+        ThreadManager._instance.crash_hook = None
+    if isinstance(sys.stdout, _StdoutCapture):  # ... nor the parent's print capture, whose queue nobody reads here
+        sys.stdout = sys.stdout._real
+    if remote.capture_prints:
+        remote.start_capture()
+
+
+def get_worker():
+    """The RemoteWaiter bound to this process by init_worker()."""
+    if _worker is None:
+        raise RuntimeError("init_worker() has not been called in this process")
+    return _worker
 
 
 class Waiter:
@@ -534,6 +673,8 @@ class Waiter:
         self._slot_ids = itertools.count(1)
         self._active_bars = set()
         self._bars_lock = threading.Lock()
+        self._channel = None  # created by remote(), together with the thread that reads it
+        self._remote_bars = {}
 
         log_file = log_file or self.settings['general'].get('log_file')
         self._log_file = open(log_file, "a", encoding="utf-8") if log_file else None
@@ -560,8 +701,7 @@ class Waiter:
 
     def _print_line(self, line, caller):
         # Called by _StdoutCapture; `caller` is (function, file, line) of the print() that wrote it.
-        segments = [part for part in line.split("\r") if part]  # keep what a "\r" progress redraw ends up showing
-        self.__write(segments[-1] if segments else "", settings=self.settings['print'], caller=caller)
+        self.__write(_visible_line(line), settings=self.settings['print'], caller=caller)
 
 
     def __to_file(self, output):
@@ -816,6 +956,77 @@ class Waiter:
                 self._active_bars.discard(slot)
 
 
+    def remote(self, name=None, capture_prints=False):
+        """
+        A handle for worker processes: their logs and progress bars are sent here and drawn by this Waiter,
+        tagged with the worker's name ("worker-1"...), among everything else. Pass it when the processes
+        are created (it cannot travel through the arguments of a task):
+
+            w = Waiter()
+            with multiprocessing.Pool(4, initializer=init_worker, initargs=(w.remote(),)) as pool:
+                ...   # in the task function: get_worker().iterate(...), get_worker().log(...)
+
+        capture_prints: the workers' print() calls are sent here too (otherwise they write straight to the
+        terminal, in the middle of the live lines). Call close() after the workers have finished.
+        """
+        if self._channel is None:
+            self._channel = _Channel()
+            self.thread_manager.create_thread("remote_listener", self.__listen_remote)
+        return RemoteWaiter(self._channel, name=name, live=self.interactive, capture_prints=capture_prints)
+
+
+    def __listen_remote(self):
+        channel = self._channel
+        error_reported = False
+        while self.thread_manager._running:
+            try:
+                if channel.poll(0.05):
+                    self.__handle_remote(channel.recv())
+            except (EOFError, OSError):
+                break
+            except Exception:
+                if not error_reported:  # a bad message must not stop the others
+                    error_reported = True
+                    traceback.print_exc(file=sys.__stderr__)
+
+
+    def __drain_remote(self):
+        """After the listener has stopped: whatever the workers already sent is still in the pipe."""
+        try:
+            while self._channel.poll(0):
+                self.__handle_remote(self._channel.recv())
+        except (EOFError, OSError):
+            pass
+
+
+    def __handle_remote(self, message):
+        if message[0] == "log":
+            _, key, text, caller, origin = message
+            self.__write(text, settings=self.settings[key], caller=caller, origin=origin)
+            return
+
+        _, kind, key, origin, desc, completed, total, now, leave = message
+        slot = ("remote", key)
+        state = self._remote_bars.get(key)
+        if state is None:
+            state = self._remote_bars[key] = _BarState(total, now)
+        elapsed = now - state.start
+        prefix = f"[{origin}] "
+        if kind == "start":
+            return  # the state above is all it is for: the bar's start time
+        if kind == "update":
+            if self.interactive:
+                rate, eta = state.update(completed, now)
+                self._put_live(slot, self._format_progress(completed, total, rate, eta, elapsed, False, desc, prefix))
+        elif kind == "final":
+            del self._remote_bars[key]
+            average = completed / elapsed if elapsed > 0 else 0.0
+            self._put_finish(slot, self._format_progress(completed, total, average, None, elapsed, True, desc, prefix) + "\n" if leave else None)
+        else:
+            self._remote_bars.pop(key, None)
+            self._put_finish(slot)
+
+
     def status(self, text=None, **values):
         """
         A live status line pinned below everything else, for numbers that keep changing:
@@ -874,7 +1085,7 @@ class Waiter:
         self.settings['general']['min_level'] = level
 
 
-    def __write(self, *args, settings=None, caller=None):
+    def __write(self, *args, settings=None, caller=None, origin=None):
 
         if settings is None:
             settings = self.settings['log']
@@ -894,7 +1105,7 @@ class Waiter:
         combination_code = self.cmd.get_combination_code(*fg_color, *bg_color, style)
         reset_code = self.cmd.get_reset_code()
         message = f"{' '.join(map(str, args))}"
-        message_type = f"[{name:^9}] "
+        message_type = f"[{name:^9}] " + (f"[{origin}] " if origin else "")
         time = f"[{datetime.now().strftime('%H:%M:%S')}] " if put_time else ""
 
         if caller is None:
@@ -928,6 +1139,8 @@ class Waiter:
             self.thread_manager.crash_hook = None
 
         self.thread_manager.wait_for_threads()
+        if self._channel is not None:
+            self.__drain_remote()
         if self._capture is not None:
             self._capture.flush_pending()
 

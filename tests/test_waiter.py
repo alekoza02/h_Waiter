@@ -3,6 +3,7 @@ Run with:  python -m unittest discover -s tests -v   (no extra dependencies)
 """
 import contextlib
 import io
+import multiprocessing
 import os
 import re
 import subprocess
@@ -15,7 +16,8 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from screen import FakeScreen  # noqa: E402
-from waiter import CMDApi, MathUtils, ThreadManager, Waiter, _BarState, _tracked  # noqa: E402
+import waiter as waiter_module  # noqa: E402
+from waiter import CMDApi, MathUtils, RemoteWaiter, ThreadManager, Waiter, _BarState, _tracked, get_worker, init_worker  # noqa: E402
 
 
 @contextlib.contextmanager
@@ -671,6 +673,144 @@ class ColorEnvironmentTests(unittest.TestCase):
 
     def test_explicit_interactive_argument_wins_over_force_color(self):
         self.assertFalse(self.run_waiter({"FORCE_COLOR": "1"}, interactive=False)[0])
+
+
+class RemoteInProcessTests(unittest.TestCase):
+    """The worker side talking to the parent inside one process: everything but the process boundary."""
+
+    def tearDown(self):
+        waiter_module._worker = None
+
+    def test_logs_and_bars_are_drawn_by_the_parent_with_the_workers_name(self):
+        with waiter_output() as (w, read):
+            remote = w.remote(name="w1")
+            remote.warning("from the worker")
+            self.assertEqual(list(remote.iterate(range(3), desc="job")), [0, 1, 2])
+        out = read()
+        warning = [line for line in out.splitlines() if "from the worker" in line][0]
+        self.assertIn("WARNING", warning)
+        self.assertIn("[w1]", warning)
+        self.assertIn("test_waiter.py", warning)  # the caller is the worker's code
+        self.assertIn("[w1] job: Completed!", out)
+        self.assertIn("3 / 3", out)
+
+    def test_average_speed_of_a_worker_bar(self):
+        with waiter_output() as (w, read):
+            for _ in w.remote(name="w1").iterate(range(6)):
+                time.sleep(0.05)
+        speed = float(re.search(r"avg ([\d.]+) it/s", read()).group(1))
+        self.assertTrue(5 < speed < 25, read())
+
+    def test_live_bars_of_several_workers_each_get_a_line(self):
+        with screen_waiter(width=120) as (w, screen):
+            first, second = w.remote(name="a"), w.remote(name="b")
+            bars = [first.iterate(range(100), desc="x"), second.iterate(range(100), desc="y")]
+            for bar in bars:
+                next(bar)
+            wait_for(lambda: "[a] x" in screen().text() and "[b] y" in screen().text())
+            lines = screen().lines()
+            self.assertEqual([line[:5] for line in lines[-2:]], ["[a] x", "[b] y"])
+            for bar in bars:
+                bar.close()  # abandoned: removed, not left stale
+            wait_for(lambda: "[a] x" not in screen().text() and "[b] y" not in screen().text())
+
+    def test_leave_false_hides_the_finished_worker_bar(self):
+        with waiter_output() as (w, read):
+            remote = w.remote(name="w1")
+            list(remote.iterate(range(3), desc="kept"))
+            list(remote.iterate(range(3), desc="hidden", leave=False))
+        self.assertIn("kept: Completed!", read())
+        self.assertNotIn("hidden", read())
+
+    def test_two_bars_of_one_worker_do_not_share_a_line(self):
+        with screen_waiter(width=120) as (w, screen):
+            remote = w.remote(name="w1")
+            outer = remote.iterate(range(100), desc="outer")
+            inner = remote.iterate(range(100), desc="inner")
+            next(outer)
+            next(inner)
+            wait_for(lambda: "outer" in screen().text() and "inner" in screen().text())
+            outer.close()
+            inner.close()
+
+    def test_a_worker_bar_sits_between_the_parents_bars_and_its_status_line(self):
+        with screen_waiter(width=120) as (w, screen):
+            w.status("pinned")
+            remote_bar = w.remote(name="w1").iterate(range(100), desc="remote")
+            next(remote_bar)
+            wait_for(lambda: "[w1] remote" in screen().text())
+            lines = screen().lines()
+            self.assertEqual(lines[-1], "pinned")
+            self.assertTrue(lines[-2].startswith("[w1] remote"))
+            remote_bar.close()
+
+    def test_worker_prints_can_be_captured(self):
+        with waiter_output() as (w, read):
+            remote = w.remote(name="w1")
+            saved = sys.stdout
+            try:
+                remote.start_capture()
+                print("printed in the worker")
+            finally:
+                sys.stdout = saved
+        line = [line for line in read().splitlines() if "printed in the worker" in line][0]
+        self.assertIn("PRINT", line)
+        self.assertIn("[w1]", line)
+
+    def test_parent_level_filter_applies_to_worker_logs(self):
+        with waiter_output() as (w, read):
+            w.set_min_level("warning")
+            remote = w.remote(name="w1")
+            remote.log("quiet")
+            remote.error("loud")
+        self.assertNotIn("quiet", read())
+        self.assertIn("loud", read())
+
+    def test_worker_output_reaches_the_log_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "run.log")
+            with waiter_output(log_file=path) as (w, _):
+                w.remote(name="w1").log("remembered")
+            with open(path, encoding="utf-8") as log:
+                self.assertIn("[w1] remembered", log.read())
+
+    def test_reporting_never_raises_even_if_the_parent_is_gone(self):
+        class BrokenChannel:
+            def send(self, message):
+                raise BrokenPipeError("parent is gone")
+
+        remote = RemoteWaiter(BrokenChannel(), name="w1")
+        remote.log("nobody is listening")
+        self.assertEqual(list(remote.iterate(range(3))), [0, 1, 2])  # the loop itself still runs
+
+    def test_init_worker_binds_the_handle(self):
+        with waiter_output() as (w, _):
+            with self.assertRaises(RuntimeError):
+                get_worker()
+            remote = w.remote(name="w1")
+            init_worker(remote)
+            self.assertIs(get_worker(), remote)
+
+    def test_handle_names_default_to_the_process_name(self):
+        with waiter_output() as (w, _):
+            self.assertEqual(w.remote().name, multiprocessing.current_process().name)
+            self.assertEqual(w.remote(name="mine").name, "mine")
+
+    def test_close_waits_for_nothing_but_still_collects_what_was_sent(self):
+        with waiter_output() as (w, read):
+            remote = w.remote(name="w1")
+            for number in range(200):
+                remote.log(f"message {number}")
+        self.assertEqual(len(re.findall(r"message \d+", read())), 200)  # a burst right before close()
+
+    def test_a_second_waiter_after_close_gets_a_fresh_channel(self):
+        with waiter_output() as (w, _):
+            first = w.remote(name="one")
+        with waiter_output() as (w, read):
+            second = w.remote(name="two")
+            second.log("second run")
+        self.assertIsNot(first._channel, second._channel)
+        self.assertIn("[two] second run", read())
 
 
 class LifecycleTests(unittest.TestCase):
