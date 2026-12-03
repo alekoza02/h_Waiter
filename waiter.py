@@ -339,6 +339,7 @@ BAR_STYLES = {
 }
 
 UNSIZED_UPDATE_INTERVAL = 0.05
+STATUS_SLOT = "__status__"  # the live line set by Waiter.status(): always the last one of the region
 
 
 class _BarState:
@@ -615,7 +616,10 @@ class Waiter:
 
     def __region(self, width, height, reset):
         lines = []
-        for value in list(self._live.values()):
+        slots = [slot for slot in self._live if slot != STATUS_SLOT]
+        if STATUS_SLOT in self._live:
+            slots.append(STATUS_SLOT)  # pinned at the bottom, below bars created after it
+        for value in [self._live[slot] for slot in slots]:
             try:
                 text = value() if callable(value) else value
             except Exception:
@@ -810,6 +814,22 @@ class Waiter:
         finally:
             with self._bars_lock:
                 self._active_bars.discard(slot)
+
+
+    def status(self, text=None, **values):
+        """
+        A live status line pinned below everything else, for numbers that keep changing:
+        `w.status(loss=0.231, lr=1e-3)` shows `loss=0.231  lr=0.001`; `w.status("warming up", step=3)` shows
+        `warming up  step=3`. Every call replaces the previous line; `w.status()` removes it. It is never written
+        to the log file, and not shown at all when the output is not animated.
+        """
+        parts = ([str(text)] if text else []) + [f"{name}={value:.4g}" if isinstance(value, float) else f"{name}={value}" for name, value in values.items()]
+        if not parts:
+            self._put_live(STATUS_SLOT, None)
+        elif self.interactive:
+            settings = self.settings['status']
+            code = self.cmd.get_combination_code(*settings['fg_color'], *settings['bg_color'], settings['style'])
+            self._put_live(STATUS_SLOT, f"{code}{'  '.join(parts)}{self.cmd.get_reset_code()}")
 
 
     def spinner(self, label="Working"):

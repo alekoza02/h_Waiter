@@ -511,6 +511,66 @@ class SpinnerTests(unittest.TestCase):
                 wait_for(lambda: "first" in screen().text() and "second" in screen().text())
 
 
+class StatusLineTests(unittest.TestCase):
+    def test_status_is_pinned_below_the_bars_and_replaced_in_place(self):
+        with screen_waiter() as (w, screen):
+            w.status(loss=0.231, lr=1e-3)
+            wait_for(lambda: "loss=0.231  lr=0.001" in screen().text())
+            for step in w.iterate(range(30), desc="bar"):  # created after the status: still drawn above it
+                if step == 3:
+                    wait_for(lambda: "bar" in screen().text())
+                    lines = screen().lines()
+                    self.assertTrue(lines[-2].startswith("bar"))
+                    self.assertEqual(lines[-1], "loss=0.231  lr=0.001")
+                    w.status("new text", step=7)
+                    wait_for(lambda: "new text  step=7" in screen().text())
+                    self.assertNotIn("loss=", screen().text())  # replaced, not stacked
+                    self.assertEqual([line[:3] for line in screen().lines()].count("bar"), 1)
+                    break
+
+    def test_empty_status_removes_the_line(self):
+        with screen_waiter() as (w, screen):
+            w.status("hello")
+            wait_for(lambda: "hello" in screen().text())
+            w.status()
+            wait_for(lambda: "hello" not in screen().text())
+
+    def test_status_goes_away_when_the_waiter_closes(self):
+        with screen_waiter() as (w, screen):
+            w.log("kept")
+            w.status("temporary")
+            wait_for(lambda: "temporary" in screen().text())
+        self.assertNotIn("temporary", screen().text())
+        self.assertIn("kept", screen().text())
+
+    def test_values_are_formatted(self):
+        with screen_waiter() as (w, screen):
+            w.status(a=1, b=0.123456789, c="x", d=1e-8)
+            wait_for(lambda: "a=1" in screen().text())
+            self.assertIn("a=1  b=0.1235  c=x  d=1e-08", screen().text())
+
+    def test_status_is_not_shown_or_logged_when_not_animated(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "run.log")
+            with waiter_output(log_file=path) as (w, read):
+                w.status("invisible", n=1)
+                w.log("visible")
+            with open(path, encoding="utf-8") as log:
+                text = log.read()
+        self.assertNotIn("invisible", read())
+        self.assertNotIn("invisible", text)
+        self.assertIn("visible", text)
+
+    def test_status_survives_a_resize(self):
+        with screen_waiter() as (w, screen):
+            w.status("still here")
+            wait_for(lambda: "still here" in screen().text())
+            w.cmd.FLAG_terminal_size_changed = True
+            wait_for(lambda: not w.cmd.FLAG_terminal_size_changed)
+            time.sleep(0.1)
+            self.assertIn("still here", screen().text())
+
+
 class FinalLineTests(unittest.TestCase):
     def test_final_line_shows_total_time_and_average_speed(self):
         with waiter_output() as (w, read):

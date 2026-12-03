@@ -53,6 +53,11 @@
         "show_current_time" : true,
         "show_caller" : true
     },
+    "status" : {
+        "fg_color": ["0x9a", "0xa5", "0xb1"],
+        "bg_color": [-1, -1, -1],
+        "style": null
+    },
     "timer" : {
         "overwrite_fast_executions" : false,
         "fast_execution_time_threshold" : 1,

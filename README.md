@@ -17,6 +17,7 @@ w.error("File not found")
 
 for epoch in w.iterate(3, desc="epoch"):                  # also: a list, a range, a generator...
     for batch in w.iterate(range(50), desc="batch"):      # nested loops: one line each
+        w.status(epoch=epoch, loss=1 / (1 + batch))       # a live line pinned at the very bottom
         sleep(0.01)
     w.log(f"epoch {epoch} done")                          # log lines are printed above the live bars
 
@@ -38,6 +39,7 @@ w.close()                                                 # prints a summary of 
 
 - **Progress bars** (`w.iterate`): colour gradient from `start_color` to `end_color`, speed, ETA and, when finished, total time and average speed. The speed is smoothed, so the ETA does not jump around. On a narrow terminal the bar shrinks, not the numbers next to it. Generators are consumed lazily, never read ahead to count them; when the size is unknown you get a counter without bar and ETA.
 - **Nested bars**: every `iterate` gets its own line at the bottom, in creation order, and finished or abandoned (`break`, exception) bars disappear on their own. `desc="epoch"` replaces the word "Progress". `leave` decides whether a finished bar stays on screen as a permanent line: by default only the outermost loop keeps it, so an inner loop does not print a "Completed!" line on every pass of the outer one (`leave=True` / `leave=False` to override).
+- **Status line**: `w.status(loss=0.231, lr=1e-3)` keeps a live line pinned below all the bars, for numbers that keep changing (`w.status("warming up", step=3)` for free text, `w.status()` to remove it). Every call replaces the previous one, so it is cheap to call on every step. It is never written to the log file and is not shown when the output is not animated.
 - **Spinner**: `with w.spinner("Downloading"):` shows an animated line while the block runs, then leaves `✔ Downloading ⟶ 3.2 sec` behind (`✘ ... failed after ...` if the block raised). The label can be changed while it runs (`spinner.label = ...`) and several spinners can run at once.
 - **Bar styles**: `iterate.style` in `settings.json`: `blocks` (default), `ascii` (`[####----]`, for terminals without the glyphs) or `dots`. The style also picks the spinner frames.
 - **Timers**: `with w("label"):` shows the elapsed time live and prints the final time. `@w.timed` does the same for every call of a function. A `Waiter` runs one timer at a time, so a timed function called while another timer is running just runs untimed, and nesting two `with` blocks raises a `RuntimeError`.
