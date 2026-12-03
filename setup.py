@@ -32,6 +32,9 @@ setup(
     long_description_content_type="text/markdown",
     packages=find_packages(exclude=("tests", "tests.*")),
     include_package_data=True,
+    package_data={
+        "": ["*.json"],  # This tells it to look for JSONs in any found package
+    },
     install_requires=read_requirements(),
     python_requires=">=3.10",
 )

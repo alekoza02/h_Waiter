@@ -4,6 +4,7 @@
         "bg_color": [-1, -1, -1],
         "style": null,
         "name" : "INFO",
+        "level" : 10,
         "show_current_time" : true,
         "show_caller" : false
     },
@@ -12,6 +13,7 @@
         "bg_color": [-1, -1, -1],
         "style": null,
         "name" : "SUCCESS",
+        "level" : 20,
         "show_current_time" : true,
         "show_caller" : true
     },
@@ -20,6 +22,7 @@
         "bg_color": [-1, -1, -1],
         "style": null,
         "name" : "WARNING",
+        "level" : 30,
         "show_current_time" : true,
         "show_caller" : true
     },
@@ -28,6 +31,7 @@
         "bg_color": [-1, -1, -1],
         "style": null,
         "name" : "ERROR",
+        "level" : 40,
         "show_current_time" : true,
         "show_caller" : true
     },
@@ -36,6 +40,16 @@
         "bg_color": [-1, -1, -1],
         "style": null,
         "name" : "CUSTOM",
+        "level" : 20,
+        "show_current_time" : true,
+        "show_caller" : true
+    },
+    "print" : {
+        "fg_color": [-1, -1, -1],
+        "bg_color": [-1, -1, -1],
+        "style": null,
+        "name" : "PRINT",
+        "level" : 10,
         "show_current_time" : true,
         "show_caller" : true
     },
@@ -52,6 +66,10 @@
         "end_color" : ["0x94", "0xb1", "0xff"]
     },
     "general" : {
-        "flush_whole_history_on_size_change" : true
+        "flush_whole_history_on_size_change" : true,
+        "log_file" : null,
+        "min_level" : 0,
+        "interactive" : "auto",
+        "capture_prints" : false
     }
 }
